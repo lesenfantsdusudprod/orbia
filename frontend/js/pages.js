@@ -102,7 +102,55 @@ function opRow(t) {
     h('div', { class: 'row-main' }, h('p', { class: 'row-title' }, t.label), h('p', { class: 'stat-note' }, dayFr(t.date))),
     h('div', { class: 'op-end' },
       h('p', { class: t.amountCents >= 0 ? 'amount-in' : 'amount-out' }, euro(t.amountCents, t.currency)),
-      h('span', { class: `status ${t.status === 'non_rapproche' ? 'status-warn' : 'status-ok'}` }, t.status === 'non_rapproche' ? 'À rapprocher' : 'Rapprochée')));
+      h('span', { class: `status ${t.status === 'rapproche' ? 'status-ok' : 'status-warn'}` }, TX_STATUS[t.status] || 'À rapprocher')));
+}
+
+const TX_STATUS = { non_rapproche: 'À rapprocher', partiel: 'Partiel', rapproche: 'Rapprochée' };
+const amountText = (cents) => (cents / 100).toFixed(2).replace('.', ',');
+
+/** Opération dépliable : rapprochements existants et suggestions. */
+function txItem(t, canMatch) {
+  const panel = h('div', { class: 'match-panel', hidden: true });
+  const reload = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
+  async function open() {
+    if (!panel.hidden) { panel.hidden = true; return; }
+    panel.hidden = false;
+    panel.replaceChildren(h('p', { class: 'muted' }, 'Chargement'));
+    const msg = h('p', { role: 'status' });
+    const say = (text, ok) => { msg.className = ok ? 'form-ok' : 'form-error'; msg.textContent = text; };
+    try {
+      const r = await api('match.suggest', { transactionId: t.id });
+      const linked = r.linked.map((m) => {
+        const reason = h('input', { class: 'filter', placeholder: 'Motif', 'aria-label': 'Motif de l’annulation', maxlength: 200 });
+        const cancel = h('button', { class: 'btn btn-ghost', onclick: async () => {
+          try { await api('match.cancel', { id: m.id, reason: reason.value }); reload(); } catch (err) { say(err.message, false); }
+        } }, 'Annuler');
+        return h('div', { class: 'row' },
+          h('div', { class: 'row-main' }, h('p', { class: 'row-title' }, m.supplier), h('p', { class: 'stat-note' }, `Relié pour ${euro(m.amountCents)}`)),
+          canMatch && h('div', { class: 'row-controls' }, reason, cancel));
+      });
+      const suggestions = r.suggestions.map((d) => {
+        const amount = h('input', { class: 'filter', value: amountText(Math.min(d.remainingCents, r.remainingCents)), inputmode: 'decimal', 'aria-label': `Montant pour ${d.supplier}` });
+        const link = h('button', { class: 'btn', onclick: async () => {
+          link.disabled = true;
+          try { await api('match.confirm', { transactionId: t.id, documentId: d.documentId, amount: amount.value, score: d.score }); reload(); } catch (err) { say(err.message, false); link.disabled = false; }
+        } }, 'Relier');
+        return h('div', { class: 'row' },
+          h('div', { class: 'row-main' },
+            h('p', { class: 'row-title' }, `${d.supplier}${d.invoiceNumber ? `, ${d.invoiceNumber}` : ''}`),
+            h('p', { class: 'stat-note' }, `${d.date ? dayFr(d.date) : 'Sans date'}, reste ${euro(d.remainingCents)} sur ${euro(d.grossCents)}`),
+            h('span', { class: `status ${d.score >= 70 ? 'status-ok' : 'status-warn'}` }, `Confiance ${d.score} %`)),
+          canMatch && h('div', { class: 'row-controls' }, amount, link));
+      });
+      panel.replaceChildren(
+        linked.length > 0 && h('div', {}, h('p', { class: 'stat-note' }, 'Documents reliés'), ...linked),
+        r.remainingCents > 0 && h('p', { class: 'stat-note' }, `Reste à rapprocher : ${euro(r.remainingCents)}`),
+        r.remainingCents > 0 && (suggestions.length ? h('div', {}, ...suggestions) : h('p', { class: 'muted' }, 'Aucun document validé ne correspond. Ajoutez et validez la facture dans Factures.')),
+        msg);
+      panel.replaceChildren(...[...panel.childNodes].filter(Boolean));
+    } catch (err) { panel.replaceChildren(h('p', { class: 'form-error' }, err.message)); }
+  }
+  return h('div', { class: 'tx' }, h('button', { class: 'tx-toggle', type: 'button', onclick: open, 'aria-label': `Rapprocher ${t.label}` }, opRow(t)), panel);
 }
 
 async function bankView(session) {
@@ -223,7 +271,7 @@ async function bankView(session) {
     h('section', { class: 'card' },
       h('h2', {}, list.total > list.items.length ? `Dernières opérations (${list.items.length} sur ${list.total})` : 'Dernières opérations'),
       list.items.length
-        ? h('div', {}, list.items.map(opRow))
+        ? h('div', {}, list.items.map((t) => txItem(t, session.permissions.includes('bank:match'))))
         : empty('bank', 'Aucune opération', 'Vos opérations apparaîtront ici après le premier import.')),
     list.imports.length > 0 && h('section', { class: 'card' },
       h('h2', {}, 'Historique des imports'),
@@ -424,12 +472,164 @@ function tripsView() {
   ];
 }
 
-function ledgerView() {
+const JOURNALS = [['BQ', 'Banque'], ['AC', 'Achats'], ['VE', 'Ventes'], ['OD', 'Opérations diverses']];
+const ledgerTabs = (active) => h('nav', { class: 'subnav', 'aria-label': 'Comptabilité' },
+  [['#/comptabilite', 'Écritures'], ['#/comptabilite/balance', 'Balance'], ['#/comptabilite/grand-livre', 'Grand livre'], ['#/comptabilite/plan', 'Plan comptable']]
+    .map(([href, label]) => h('a', { href, 'aria-current': href === active ? 'page' : null }, label)));
+const ledgerHead = (active) => [
+  title('Comptabilité', 'Écritures en partie double, balance et grand livre.'),
+  h('div', { class: 'notice' }, h('p', {}, 'Comptabilité préparatoire : faites-la vérifier avant tout usage officiel.')),
+  ledgerTabs(active)
+];
+const accountOptions = (accounts, filter, selected) => accounts.filter(filter).map((a) => h('option', { value: a.account, selected: a.account === selected }, `${a.account} ${a.label}`));
+const centsCell = (c) => h('td', { class: 'num' }, c ? amountText(c) : '');
+
+function entryCard(e, perms, say) {
+  const reload = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
+  const act = (action, payload) => async (ev) => {
+    ev.currentTarget.disabled = true;
+    try { await api(action, payload()); reload(); } catch (err) { say(err.message, false); ev.currentTarget.disabled = false; }
+  };
+  const reason = h('input', { class: 'filter', placeholder: 'Motif', 'aria-label': 'Motif de la contrepassation', maxlength: 200 });
+  const isDraft = e.status === 'brouillon';
+  return h('article', { class: 'entry' },
+    h('div', { class: 'row' },
+      h('div', { class: 'row-main' },
+        h('p', { class: 'row-title' }, e.label),
+        h('p', { class: 'stat-note' }, `${isDraft ? 'Brouillon' : e.number}, ${dayFr(e.date)}, journal ${e.journal}`)),
+      h('span', { class: `status ${isDraft ? 'status-warn' : e.reversed ? '' : 'status-ok'}` }, isDraft ? 'À valider' : e.reversed ? 'Contrepassée' : 'Validée')),
+    h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Compte'), h('th', { scope: 'col', class: 'num' }, 'Débit'), h('th', { scope: 'col', class: 'num' }, 'Crédit'))),
+      h('tbody', {}, e.lines.map((l) => h('tr', {}, h('td', {}, l.account), centsCell(l.debitCents), centsCell(l.creditCents)))))),
+    h('div', { class: 'form-foot' },
+      isDraft && perms.includes('ledger:validate') && h('button', { class: 'btn', onclick: act('ledger.validate', () => ({ id: e.id })) }, 'Valider l’écriture'),
+      isDraft && perms.includes('ledger:write') && h('button', { class: 'btn btn-ghost', onclick: act('ledger.discard', () => ({ id: e.id })) }, 'Abandonner'),
+      !isDraft && !e.reversed && !String(e.documentRef).startsWith('contrepassation:') && perms.includes('ledger:validate') && [reason, h('button', { class: 'btn btn-ghost', onclick: act('ledger.reverse', () => ({ id: e.id, reason: reason.value })) }, 'Contrepasser')]));
+}
+
+function newEntryForm(accounts, say) {
+  const linesBox = h('div', { class: 'lines' });
+  const total = h('p', { class: 'stat-note', role: 'status' });
+  const cents = (v) => Math.round(Number(String(v).replace(/\s/g, '').replace(',', '.')) * 100) || 0;
+  const refresh = () => {
+    let d = 0; let c = 0;
+    linesBox.querySelectorAll('.line').forEach((l) => { d += cents(l.querySelector('[name=debit]').value); c += cents(l.querySelector('[name=credit]').value); });
+    total.textContent = `Débit ${euro(d)}, crédit ${euro(c)}${d === c ? '' : `, écart ${euro(d - c)}`}`;
+    total.className = d === c && d > 0 ? 'form-ok' : 'stat-note';
+  };
+  const addLine = () => linesBox.append(h('div', { class: 'line' },
+    h('select', { name: 'account', 'aria-label': 'Compte' }, h('option', { value: '' }, 'Compte'), accountOptions(accounts, (a) => a.active)),
+    h('input', { name: 'debit', placeholder: 'Débit', inputmode: 'decimal', 'aria-label': 'Débit', oninput: refresh }),
+    h('input', { name: 'credit', placeholder: 'Crédit', inputmode: 'decimal', 'aria-label': 'Crédit', oninput: refresh })));
+  addLine(); addLine(); refresh();
+  const form = h('form', { class: 'card form', novalidate: true, onsubmit: async (ev) => {
+    ev.preventDefault();
+    const lines = [...linesBox.querySelectorAll('.line')].map((l) => ({ account: l.querySelector('[name=account]').value, debit: l.querySelector('[name=debit]').value, credit: l.querySelector('[name=credit]').value })).filter((l) => l.account || l.debit || l.credit);
+    try {
+      await api('ledger.createDraft', { journal: form.elements.journal.value, date: form.elements.date.value, label: form.elements.label.value, lines });
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } catch (err) { say(err.message, false); }
+  } },
+    h('h2', {}, 'Nouvelle écriture'),
+    h('div', { class: 'form-grid' },
+      field('Journal', h('select', { name: 'journal' }, JOURNALS.map(([k, l]) => h('option', { value: k, selected: k === 'OD' }, l)))),
+      field('Date', h('input', { name: 'date', type: 'date' })),
+      field('Libellé', h('input', { name: 'label', maxlength: 120 }))),
+    linesBox, total,
+    h('div', { class: 'form-foot' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => addLine() }, icon('plus'), 'Ajouter une ligne'), h('button', { class: 'btn', type: 'submit' }, 'Créer le brouillon')));
+  return form;
+}
+
+async function ledgerView(session) {
+  const perms = session.permissions;
+  const [{ accounts }, { entries, ready }, todo] = await Promise.all([api('ledger.accounts'), api('ledger.entries'), api('ledger.todo')]);
+  if (ready === false) return [...ledgerHead('#/comptabilite'), h('div', { class: 'notice' }, h('p', {}, 'Créez d’abord l’espace Orbia dans Réglages, Stockage.'))];
+  const message = h('p', { role: 'status' });
+  const say = (text, ok) => { message.className = ok ? 'form-ok' : 'form-error'; message.textContent = text; };
+  const propose = (payload) => async (ev) => {
+    ev.currentTarget.disabled = true;
+    try { await api('ledger.propose', payload()); window.dispatchEvent(new HashChangeEvent('hashchange')); } catch (err) { say(err.message, false); ev.currentTarget.disabled = false; }
+  };
+  const docRows = todo.documents.map((d) => {
+    const sale = d.type === 'facture_emise';
+    const select = h('select', { class: 'filter', 'aria-label': sale ? 'Compte de produit' : 'Compte de charge' },
+      accountOptions(accounts, (a) => a.active && a.account.startsWith(sale ? '7' : '6'), sale ? '706' : '6064'));
+    return h('div', { class: 'row' },
+      h('div', { class: 'row-main' }, h('p', { class: 'row-title' }, d.supplier || 'Document'), h('p', { class: 'stat-note' }, `${sale ? 'Vente' : 'Achat'}, ${d.date ? dayFr(d.date) : ''}, ${euro(d.grossCents)}`)),
+      perms.includes('ledger:write') && h('div', { class: 'row-controls' }, select,
+        h('button', { class: 'btn btn-ghost', onclick: propose(() => (sale ? { documentId: d.id, productAccount: select.value } : { documentId: d.id, chargeAccount: select.value })) }, 'Préparer l’écriture')));
+  });
+  const payRows = todo.payments.map((p) => h('div', { class: 'row' },
+    h('div', { class: 'row-main' }, h('p', { class: 'row-title' }, p.label), h('p', { class: 'stat-note' }, `Paiement, ${dayFr(p.date)}, ${euro(p.amountCents)}`)),
+    perms.includes('ledger:write') && h('div', { class: 'row-controls' }, h('button', { class: 'btn btn-ghost', onclick: propose(() => ({ matchId: p.id })) }, 'Préparer l’écriture'))));
+  const drafts = entries.filter((e) => e.status === 'brouillon');
+  const posted = entries.filter((e) => e.status === 'valide');
   return [
-    title('Comptabilité', 'Journaux, grand livre, balance et clôture.'),
-    h('section', { class: 'card' },
-      tabs(['Journaux', 'Grand livre', 'Balance', 'Clôture']),
-      empty('ledger', 'Aucune écriture', 'Les écritures apparaîtront ici lorsque le module comptable sera en service.'))
+    ...ledgerHead('#/comptabilite'),
+    message,
+    (docRows.length + payRows.length) > 0 && h('section', { class: 'card' }, h('h2', {}, `À comptabiliser (${docRows.length + payRows.length})`), h('div', {}, docRows, payRows)),
+    drafts.length > 0 && h('section', { class: 'card' }, h('h2', {}, `Brouillons (${drafts.length})`), h('div', {}, drafts.map((e) => entryCard(e, perms, say)))),
+    perms.includes('ledger:write') && newEntryForm(accounts, say),
+    h('section', { class: 'card' }, h('h2', {}, 'Écritures validées'),
+      posted.length ? h('div', {}, posted.map((e) => entryCard(e, perms, say))) : empty('ledger', 'Aucune écriture validée', 'Préparez une écriture depuis une facture validée, ou créez-la à la main.'))
+  ];
+}
+
+function periodForm(onChange) {
+  const from = h('input', { type: 'date', 'aria-label': 'Du' });
+  const to = h('input', { type: 'date', 'aria-label': 'Au' });
+  return h('div', { class: 'filters' }, field('Du', from), field('Au', to), h('button', { class: 'btn btn-ghost', onclick: () => onChange(from.value, to.value) }, 'Afficher'));
+}
+
+async function balanceView() {
+  const slot = h('div', {});
+  async function show(from, to) {
+    try {
+      const r = await api('ledger.balance', { from, to });
+      slot.replaceChildren(
+        h('p', {}, h('span', { class: `status ${r.balanced ? 'status-ok' : 'status-error'}` }, r.balanced ? 'Débit = crédit' : 'Déséquilibre : à corriger')),
+        r.rows.length ? h('div', { class: 'table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, ['Compte', 'Intitulé', '=Débit', '=Crédit', '=Solde'].map((c) => h('th', { scope: 'col', class: c.startsWith('=') ? 'num' : '' }, c.replace('=', ''))))),
+          h('tbody', {}, r.rows.map((row) => h('tr', {}, h('td', {}, row.account), h('td', {}, row.label), centsCell(row.debitCents), centsCell(row.creditCents), h('td', { class: 'num' }, amountText(row.balanceCents))))),
+          h('tfoot', {}, h('tr', {}, h('th', { colspan: '2' }, 'Total'), centsCell(r.debitCents), centsCell(r.creditCents), h('td', {}))))) : empty('ledger', 'Aucune écriture validée', 'La balance se remplit avec les écritures validées.'));
+    } catch (err) { slot.replaceChildren(h('p', { class: 'form-error' }, err.message)); }
+  }
+  await show('', '');
+  return [...ledgerHead('#/comptabilite/balance'), h('section', { class: 'card' }, h('h2', {}, 'Balance'), periodForm(show), slot)];
+}
+
+async function accountLedgerView() {
+  const { accounts } = await api('ledger.accounts');
+  const select = h('select', { class: 'filter', 'aria-label': 'Compte' }, accountOptions(accounts, () => true, '512'));
+  const slot = h('div', {});
+  async function show() {
+    try {
+      const r = await api('ledger.account', { account: select.value });
+      slot.replaceChildren(r.lines.length ? h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, ['Date', 'Pièce', 'Libellé', '=Débit', '=Crédit', '=Solde'].map((c) => h('th', { scope: 'col', class: c.startsWith('=') ? 'num' : '' }, c.replace('=', ''))))),
+        h('tbody', {}, r.lines.map((l) => h('tr', {}, h('td', {}, dayFr(l.date)), h('td', {}, l.number), h('td', {}, l.label), centsCell(l.debitCents), centsCell(l.creditCents), h('td', { class: 'num' }, amountText(l.balanceCents))))))) : h('p', { class: 'muted' }, 'Aucune écriture validée sur ce compte.'));
+    } catch (err) { slot.replaceChildren(h('p', { class: 'form-error' }, err.message)); }
+  }
+  select.addEventListener('change', show);
+  await show();
+  return [...ledgerHead('#/comptabilite/grand-livre'), h('section', { class: 'card' }, h('h2', {}, 'Grand livre'), field('Compte', select), slot)];
+}
+
+async function chartView(session) {
+  const { accounts } = await api('ledger.accounts');
+  const message = h('p', { role: 'status' });
+  const form = h('form', { class: 'card form', novalidate: true, onsubmit: async (ev) => {
+    ev.preventDefault();
+    try { await api('ledger.addAccount', { account: form.elements.account.value, label: form.elements.label.value }); window.dispatchEvent(new HashChangeEvent('hashchange')); }
+    catch (err) { message.className = 'form-error'; message.textContent = err.message; }
+  } }, h('h2', {}, 'Ajouter un compte'),
+    h('div', { class: 'form-grid' }, field('Numéro', h('input', { name: 'account', inputmode: 'numeric', maxlength: 8 })), field('Intitulé', h('input', { name: 'label', maxlength: 80 }))),
+    message, h('div', { class: 'form-foot' }, h('button', { class: 'btn', type: 'submit' }, 'Ajouter le compte')));
+  return [
+    ...ledgerHead('#/comptabilite/plan'),
+    session.permissions.includes('ledger:validate') && form,
+    h('section', { class: 'card' }, h('h2', {}, `Plan comptable (${accounts.length} comptes)`),
+      h('div', {}, accounts.map((a) => h('div', { class: 'row' }, h('p', { class: 'row-main' }, h('strong', {}, a.account), ' ', a.label), h('span', { class: 'status' }, a.type)))))
   ];
 }
 
@@ -439,5 +639,8 @@ export const PAGES = {
   '/projets': eventsView,
   '/tva': vatView,
   '/deplacements': tripsView,
-  '/comptabilite': ledgerView
+  '/comptabilite': ledgerView,
+  '/comptabilite/balance': balanceView,
+  '/comptabilite/grand-livre': accountLedgerView,
+  '/comptabilite/plan': chartView
 };

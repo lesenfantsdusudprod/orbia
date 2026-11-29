@@ -207,6 +207,114 @@ const ACTIONS = Object.freeze({
     }
   },
 
+  'match.suggest': {
+    permission: 'bank:read',
+    run: (payload) => MatchService.forTransaction(asPlainObject_(payload).transactionId)
+  },
+
+  'match.confirm': {
+    permission: 'bank:match',
+    run: (payload, ctx) => {
+      const match = withLock_(() => MatchService.confirm_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'MATCH_CONFIRMED', action: ctx.action, actor: ctx.user.email, message: 'Opération ' + match.transactionId + ' reliée à ' + match.documentId + ' pour ' + match.amountCents + ' centimes.', correlationId: ctx.correlationId });
+      return { match };
+    }
+  },
+
+  'match.cancel': {
+    permission: 'bank:match',
+    run: (payload, ctx) => {
+      const data = asPlainObject_(payload);
+      const reason = cleanString_(data.reason, 'Motif', 200);
+      if (!reason) throw ERR.validation('Indiquez le motif.');
+      const match = withLock_(() => MatchService.cancel_(data.id, reason), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'MATCH_CANCELLED', action: ctx.action, actor: ctx.user.email, message: 'Rapprochement ' + match.id + ' annulé. Motif : ' + reason, correlationId: ctx.correlationId });
+      return { match };
+    }
+  },
+
+  'ledger.accounts': {
+    permission: 'ledger:read',
+    run: () => ({ accounts: LedgerService.accounts() })
+  },
+
+  'ledger.addAccount': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const account = withLock_(() => LedgerService.addAccount_(asPlainObject_(payload)), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ACCOUNT_ADDED', action: ctx.action, actor: ctx.user.email, message: 'Compte ajouté : ' + account.account + ' ' + account.label + '.', correlationId: ctx.correlationId });
+      return { account };
+    }
+  },
+
+  'ledger.todo': {
+    permission: 'ledger:read',
+    run: () => LedgerService.todo()
+  },
+
+  'ledger.entries': {
+    permission: 'ledger:read',
+    run: () => LedgerService.entries()
+  },
+
+  'ledger.createDraft': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.createFromInput_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.propose': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.propose_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon proposé ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.validate': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.validate_(asPlainObject_(payload).id, ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_VALIDATED', action: ctx.action, actor: ctx.user.email, message: 'Écriture ' + entry.number + ' validée.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.discard': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.discard_(asPlainObject_(payload).id), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DISCARDED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon abandonné : ' + entry.id + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.reverse': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const data = asPlainObject_(payload);
+      const reason = cleanString_(data.reason, 'Motif', 200);
+      if (!reason) throw ERR.validation('Indiquez le motif de la contrepassation.');
+      const entry = withLock_(() => LedgerService.reverse_(data.id, reason, ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_REVERSED', action: ctx.action, actor: ctx.user.email, message: 'Contrepassation ' + entry.number + ' de ' + entry.reversalOf + '. Motif : ' + reason, correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.balance': {
+    permission: 'ledger:read',
+    run: (payload) => LedgerService.balance(asPlainObject_(payload))
+  },
+
+  'ledger.account': {
+    permission: 'ledger:read',
+    run: (payload) => LedgerService.accountLedger(asPlainObject_(payload))
+  },
+
   'logs.list': {
     permission: 'logs:read',
     run: () => ({ entries: LogRepository.list() })

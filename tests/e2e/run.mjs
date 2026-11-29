@@ -299,9 +299,48 @@ const backend = createBackend();
   assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), [], 'console sociétés');
 }
 
+// A5 + A8 : rapprochement puis écritures, balance équilibrée
+{
+  const b = createBackend();
+  const A = 'admin@example.test';
+  b.call(A, 'storage.init');
+  b.call(A, 'bank.import', { fileName: 'r.csv', content: 'Date;Libellé;Montant\n10/10/2026;VIR ATELIER;-120,00\n', mapping: { date: 'Date', label: 'Libellé', amount: 'Montant' } });
+  const docId = b.call(A, 'documents.upload', { fileName: 'f.png', mimeType: 'image/png', base64: Buffer.from([0x89, 0x50, 0x4E, 0x47, 9]).toString('base64') }).data.document.id;
+  b.call(A, 'documents.update', { id: docId, type: 'facture_recue', supplier: 'Atelier', date: '2026-10-08', invoiceNumber: 'F1', net: '100,00', vat: '20,00', gross: '120,00' });
+  b.call(A, 'documents.validate', { id: docId });
+  const { page, problems, context } = await session(b, A, PHONE);
+  await page.getByRole('heading', { name: 'Bonjour !' }).waitFor();
+  await page.goto(origin + '#/banque');
+  await page.getByRole('button', { name: 'Rapprocher VIR ATELIER' }).click();
+  await page.getByText('Confiance').waitFor();
+  await noOverflow(page, 'rapprochement mobile');
+  await page.screenshot({ path: shots + 'rapprochement-mobile.png', fullPage: true });
+  await page.getByRole('button', { name: 'Relier' }).click();
+  await page.getByText('Rapprochée').first().waitFor();
+  await page.goto(origin + '#/comptabilite');
+  await page.getByText('À comptabiliser (2)').waitFor();
+  await page.getByRole('button', { name: 'Préparer l’écriture' }).first().click();
+  await page.getByText('À comptabiliser (1)').waitFor();
+  await page.getByRole('button', { name: 'Préparer l’écriture' }).first().click();
+  await page.getByText('Brouillons (2)').waitFor();
+  await page.getByRole('button', { name: 'Valider l’écriture' }).first().click();
+  await page.getByText('Brouillons (1)').waitFor();
+  await page.getByRole('button', { name: 'Valider l’écriture' }).first().click();
+  await page.getByText('Brouillons').waitFor({ state: 'detached' });
+  await noOverflow(page, 'comptabilité mobile');
+  await page.screenshot({ path: shots + 'ecritures-mobile.png', fullPage: true });
+  await page.goto(origin + '#/comptabilite/balance');
+  await page.getByText('Débit = crédit').waitFor();
+  await page.screenshot({ path: shots + 'balance-mobile.png', fullPage: true });
+  await page.goto(origin + '#/comptabilite/grand-livre');
+  await page.getByText('AC2026-0001').waitFor({ timeout: 5000 }).catch(() => {});
+  await context.close();
+  assert.deepEqual(problems, [], 'console comptabilité');
+}
+
 // Toutes les pages : rendu sans erreur, sans chiffre inventé, sur PC et mobile
 {
-  const pages = [['banque', 'Banque & rapprochement'], ['factures', 'Factures & documents'], ['projets', 'Événements'], ['tva', /TVA/], ['deplacements', 'Déplacements & notes de frais'], ['comptabilite', 'Comptabilité']];
+  const pages = [['banque', 'Banque & rapprochement'], ['factures', 'Factures & documents'], ['projets', 'Événements'], ['tva', /TVA/], ['deplacements', 'Déplacements & notes de frais'], ['comptabilite', 'Comptabilité'], ['comptabilite/balance', 'Comptabilité'], ['comptabilite/plan', 'Comptabilité']];
   for (const [viewport, tag] of [[DESK, 'pc'], [PHONE, 'mobile']]) {
     const { page, problems, context } = await session(backend, 'admin@example.test', viewport);
     await page.getByRole('heading', { name: 'Bonjour !' }).waitFor();

@@ -1,7 +1,7 @@
 # orbia.
 
 Application privée de gestion comptable, en construction par étapes.
-**État actuel : étape A4** (socle, droits, stockage, sauvegardes, import bancaire, documents).
+**État actuel : étapes A1 à A5 et A8** (stockage, banque, documents, rapprochement, comptabilité en partie double).
 
 - `frontend/` : interface statique publiée sur GitHub Pages
 - `backend/` : Google Apps Script, seul à accéder aux données

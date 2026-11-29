@@ -247,3 +247,20 @@ td.num, th.num { text-align: right; }
 
 .switcher { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .switcher .btn { min-height: 40px; }
+
+/* Rapprochement et comptabilité */
+.tx { border-top: 1px solid var(--line); }
+.tx:first-child { border-top: 0; }
+.tx .op { border-top: 0; }
+.tx-toggle { display: block; width: 100%; padding: 0; text-align: left; background: none; border: 0; cursor: pointer; }
+.match-panel { display: grid; gap: 8px; padding: 4px 0 14px; }
+.match-panel .filter { flex: 0 1 120px; }
+.entry { padding: 12px 0; border-top: 1px solid var(--line); display: grid; gap: 8px; }
+.entry:first-child { border-top: 0; }
+.entry .row { border-top: 0; padding: 0; }
+.lines { display: grid; gap: 8px; }
+.line { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.line select, .line input { min-height: 44px; padding: 6px 10px; border: 1px solid #A9A08D; border-radius: var(--radius-control); background: var(--white); min-width: 0; font-size: 1rem; }
+tfoot th, tfoot td { font-weight: 700; border-top: 2px solid var(--line); }
+.filters .field { flex: 1 1 140px; }
+.filters > .btn { align-self: end; }

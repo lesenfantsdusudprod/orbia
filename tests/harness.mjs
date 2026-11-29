@@ -36,7 +36,7 @@ export function createBackend({ props = {} } = {}) {
       base64Encode: (b) => Buffer.from(b).toString('base64'),
       newBlob: (bytes, mime, name) => ({ bytes, mime, name }),
       base64EncodeWebSafe: (b) => Buffer.from(b).toString('base64url'),
-      formatDate: (d) => d.toISOString().slice(0, 7)
+      formatDate: (d, _, p) => d.toISOString().slice(0, p === 'yyyy-MM-dd' ? 10 : 7)
     },
     UrlFetchApp: {
       fetch(url, options) {

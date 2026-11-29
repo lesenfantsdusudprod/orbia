@@ -2,7 +2,7 @@
  * Schéma du classeur. Pour une évolution : ajouter des colonnes À LA FIN, puis
  * incrémenter SCHEMA_VERSION. Une colonne existante n'est jamais renommée.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const SCHEMA = Object.freeze({
   Settings: ['key', 'value', 'updatedAt'],
@@ -11,11 +11,11 @@ const SCHEMA = Object.freeze({
   BankTransactions: ['id', 'sourceId', 'operationDate', 'valueDate', 'rawLabel', 'amountCents', 'currency', 'account', 'status', 'importId', 'balanceCents'],
   Documents: ['id', 'driveFileId', 'sha256', 'type', 'supplier', 'date', 'invoiceNumber', 'netCents', 'vatCents', 'grossCents', 'ocrStatus', 'validationStatus', 'fileName', 'mimeType', 'uploadedBy', 'uploadedAt'],
   DocumentVATLines: ['documentId', 'netCents', 'rate', 'vatCents', 'treatment', 'chargeability', 'deductibility', 'justification'],
-  Matches: ['id', 'transactionId', 'documentId', 'amountCents', 'method', 'score', 'validatedBy'],
+  Matches: ['id', 'transactionId', 'documentId', 'amountCents', 'method', 'score', 'validatedBy', 'status', 'createdAt', 'reason'],
   Projects: ['id', 'name', 'status', 'budgetCents', 'startDate', 'endDate', 'active'],
   Allocations: ['id', 'sourceId', 'projectId', 'amountCents', 'percent', 'rule', 'validation'],
   ChartOfAccounts: ['account', 'label', 'type', 'version', 'active'],
-  JournalEntries: ['id', 'journal', 'date', 'documentRef', 'label', 'status', 'author', 'createdAt', 'period'],
+  JournalEntries: ['id', 'journal', 'date', 'documentRef', 'label', 'status', 'author', 'createdAt', 'period', 'number', 'reversalOf', 'validatedBy', 'validatedAt'],
   JournalLines: ['entryId', 'account', 'debitCents', 'creditCents', 'documentRef', 'projectId'],
   VATPeriods: ['period', 'status', 'figures', 'checks', 'validatedAt', 'filingProof'],
   Expenses: ['id', 'beneficiary', 'reason', 'date', 'status', 'documents'],

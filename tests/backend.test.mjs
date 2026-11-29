@@ -683,3 +683,123 @@ test('Copie du serveur : sans réglage, le propriétaire devient administrateur'
   assert.equal(b.call('proprio@example.test', 'session.get').data.user.role, 'admin');
   assert.equal(code(b.call('autre@example.test', 'session.get')), 'NOT_ALLOWED');
 });
+
+// ---------- A5 : rapprochement ----------
+function a5Setup() {
+  const b = ready();
+  imp(b, 'Date;Libellé;Montant\n10/10/2026;VIR ATELIER F1;-1000,00\n12/10/2026;Client X;500,00\n', { date: 'Date', label: 'Libellé', amount: 'Montant' });
+  const mk = (base64, mime, f) => { const id = b.call(ADMIN, 'documents.upload', { fileName: 'x', mimeType: mime, base64 }).data.document.id; b.call(ADMIN, 'documents.update', { id, ...f }); b.call(ADMIN, 'documents.validate', { id }); return id; };
+  const d600 = mk(PNG, 'image/png', { ...fields, supplier: 'Atelier', invoiceNumber: 'F1', net: '500,00', vat: '100,00', gross: '600,00', date: '2026-10-08' });
+  const d400 = mk(PDF, 'application/pdf', { ...fields, supplier: 'Atelier', invoiceNumber: 'F2', net: '', vat: '', gross: '400,00', date: '2026-10-09' });
+  const [out, inc] = book(b).tabs.BankTransactions.slice(1).map((r) => r[0]);
+  return { b, d600, d400, out, inc };
+}
+const txStatus = (b, id) => book(b).tabs.BankTransactions.find((r) => r[0] === id)[8];
+
+test('A5 : un virement de 1 000 € relié à deux factures de 600 et 400 € est entièrement rapproché', () => {
+  const { b, d600, d400, out } = a5Setup();
+  const s = b.call(ADMIN, 'match.suggest', { transactionId: out }).data;
+  assert.equal(s.remainingCents, 100000);
+  assert.equal(s.suggestions[0].supplier, 'Atelier');
+  assert.equal(b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' }).data.match.transactionStatus, 'partiel');
+  assert.equal(b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d400, amount: '400,00' }).data.match.transactionStatus, 'rapproche');
+  assert.equal(txStatus(b, out), 'rapproche');
+  assert.equal(b.call(ADMIN, 'match.suggest', { transactionId: out }).data.suggestions.length, 0);
+});
+
+test('A5 : jamais plus que le paiement ni que la facture, et bon sens de paiement', () => {
+  const { b, d600, d400, out, inc } = a5Setup();
+  assert.equal(code(b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '700,00' })), 'VALIDATION');
+  b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' });
+  assert.equal(code(b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d400, amount: '401,00' })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'match.confirm', { transactionId: inc, documentId: d400, amount: '100,00' })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d400, amount: '-5' })), 'VALIDATION');
+});
+
+test('A5 : annulation tracée, jamais effacée, et droits', () => {
+  const { b, d600, out } = a5Setup();
+  b.call(ADMIN, 'users.save', { email: 'collab@example.test', role: 'collaborateur', active: true });
+  assert.equal(code(b.call('collab@example.test', 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' })), 'FORBIDDEN');
+  const id = b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' }).data.match.id;
+  assert.equal(code(b.call(ADMIN, 'match.cancel', { id })), 'VALIDATION');
+  assert.equal(b.call(ADMIN, 'match.cancel', { id, reason: 'Mauvaise facture' }).ok, true);
+  assert.equal(txStatus(b, out), 'non_rapproche');
+  assert.equal(book(b).tabs.Matches.length, 2);
+  assert.equal(book(b).tabs.Matches[1][7], 'annule');
+});
+
+// ---------- A8 : moteur comptable ----------
+const L = (account, debit, credit) => ({ account, debit, credit });
+
+test('A8 : plan comptable initial et ajout contrôlé', () => {
+  const b = ready();
+  const accounts = b.call(ADMIN, 'ledger.accounts').data.accounts;
+  assert.ok(accounts.some((a) => a.account === '512'));
+  assert.equal(b.call(ADMIN, 'ledger.addAccount', { account: '6226', label: 'Honoraires artistes' }).ok, true);
+  assert.equal(code(b.call(ADMIN, 'ledger.addAccount', { account: '6226', label: 'Doublon' })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.addAccount', { account: '9xx', label: 'x' })), 'VALIDATION');
+  assert.equal(book(b).tabs.ChartOfAccounts.length, accounts.length + 2);
+});
+
+test('A8 : débit = crédit au centime, sinon refus', () => {
+  const b = ready();
+  const base = { journal: 'OD', date: '2026-10-01', label: 'Test' };
+  assert.equal(code(b.call(ADMIN, 'ledger.createDraft', { ...base, lines: [L('512', '100,00', ''), L('101', '', '99,99')] })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.createDraft', { ...base, lines: [L('512', '100,00', '100,00'), L('101', '', '')] })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.createDraft', { ...base, lines: [L('999', '1', ''), L('101', '', '1')] })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.createDraft', { ...base, journal: 'XX', lines: [L('512', '1', ''), L('101', '', '1')] })), 'VALIDATION');
+  assert.equal(b.call(ADMIN, 'ledger.createDraft', { ...base, lines: [L('512', '100,00', ''), L('101', '', '100,00')] }).ok, true);
+});
+
+test('A8 : validation numérotée, verrouillage, contrepassation tracée', () => {
+  const b = ready();
+  const id = b.call(ADMIN, 'ledger.createDraft', { journal: 'OD', date: '2026-10-01', label: 'Apport', lines: [L('512', '1 000,00', ''), L('101', '', '1 000,00')] }).data.entry.id;
+  const v = b.call(ADMIN, 'ledger.validate', { id }).data.entry;
+  assert.equal(v.number, 'OD2026-0001');
+  assert.equal(code(b.call(ADMIN, 'ledger.validate', { id })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.discard', { id })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.reverse', { id })), 'VALIDATION');
+  const r = b.call(ADMIN, 'ledger.reverse', { id, reason: 'Erreur de compte' }).data.entry;
+  assert.ok(/^OD\d{4}-000[12]$/.test(r.number));
+  assert.equal(code(b.call(ADMIN, 'ledger.reverse', { id, reason: 'encore' })), 'VALIDATION');
+  const bal = b.call(ADMIN, 'ledger.balance', {}).data;
+  assert.equal(bal.balanced, true);
+  assert.ok(bal.rows.every((row) => row.balanceCents === 0));
+  assert.ok(b.call(ADMIN, 'ledger.entries').data.entries.find((e) => e.id === id).reversed);
+});
+
+test('A8 : un apport en capital n\'est pas une recette', () => {
+  const b = ready();
+  const id = b.call(ADMIN, 'ledger.createDraft', { journal: 'BQ', date: '2026-10-01', label: 'Apport', lines: [L('512', '1 000,00', ''), L('101', '', '1 000,00')] }).data.entry.id;
+  b.call(ADMIN, 'ledger.validate', { id });
+  const rows = b.call(ADMIN, 'ledger.balance', {}).data.rows;
+  assert.ok(!rows.some((r) => r.account.startsWith('7')));
+});
+
+test('A8 : propositions depuis une facture et un paiement, en brouillon, une seule fois', () => {
+  const { b, d600, out } = a5Setup();
+  const draft = b.call(ADMIN, 'ledger.propose', { documentId: d600, chargeAccount: '611' }).data.entry;
+  assert.equal(draft.status, 'brouillon');
+  assert.deepEqual(draft.lines.map((l) => [l.account, l.debitCents, l.creditCents]), [['611', 50000, 0], ['44566', 10000, 0], ['401', 0, 60000]]);
+  assert.equal(code(b.call(ADMIN, 'ledger.propose', { documentId: d600 })), 'VALIDATION');
+  assert.equal(code(b.call(ADMIN, 'ledger.propose', { documentId: b.call(ADMIN, 'ledger.todo').data.documents[0].id, chargeAccount: '706' })), 'VALIDATION');
+  const m = b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' }).data.match;
+  const pay = b.call(ADMIN, 'ledger.propose', { matchId: m.id }).data.entry;
+  assert.deepEqual(pay.lines.map((l) => [l.account, l.debitCents, l.creditCents]), [['401', 60000, 0], ['512', 0, 60000]]);
+  b.call(ADMIN, 'ledger.validate', { id: pay.id });
+  assert.equal(code(b.call(ADMIN, 'match.cancel', { id: m.id, reason: 'x' })), 'VALIDATION');
+  b.call(ADMIN, 'ledger.validate', { id: draft.id });
+  const ledger401 = b.call(ADMIN, 'ledger.account', { account: '401' }).data.lines;
+  assert.equal(ledger401.at(-1).balanceCents, 0);
+  assert.deepEqual(b.call(ADMIN, 'ledger.todo').data.payments, []);
+});
+
+test('A8 : droits par rôle', () => {
+  const b = ready();
+  b.call(ADMIN, 'users.save', { email: 'collab@example.test', role: 'collaborateur', active: true });
+  const lines = [L('512', '1', ''), L('101', '', '1')];
+  assert.equal(code(b.call('collab@example.test', 'ledger.createDraft', { journal: 'OD', date: '2026-10-01', label: 'x', lines })), 'FORBIDDEN');
+  assert.equal(b.call('collab@example.test', 'ledger.balance', {}).ok, true);
+  const id = b.call(ADMIN, 'ledger.createDraft', { journal: 'OD', date: '2026-10-01', label: 'x', lines }).data.entry.id;
+  assert.equal(code(b.call('collab@example.test', 'ledger.validate', { id })), 'FORBIDDEN');
+});

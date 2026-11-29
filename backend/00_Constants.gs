@@ -3,7 +3,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.7.1';
+const ORBIA_VERSION = '0.8.0-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur
@@ -54,7 +54,7 @@ const ROLES = Object.freeze({ ADMIN: 'admin', COLLABORATEUR: 'collaborateur', LE
 
 /** Matrice des droits : tout ce qui n'est pas listé est refusé. */
 const ROLE_PERMISSIONS = Object.freeze({
-  admin: Object.freeze(['session:read', 'company:read', 'company:write', 'users:manage', 'logs:read', 'logs:write', 'storage:manage', 'bank:read', 'bank:import', 'documents:read', 'documents:write', 'documents:validate']),
-  collaborateur: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'documents:write']),
-  lecture: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read'])
+  admin: Object.freeze(['session:read', 'company:read', 'company:write', 'users:manage', 'logs:read', 'logs:write', 'storage:manage', 'bank:read', 'bank:import', 'documents:read', 'documents:write', 'documents:validate', 'bank:match', 'ledger:read', 'ledger:write', 'ledger:validate']),
+  collaborateur: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'documents:write', 'ledger:read']),
+  lecture: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'ledger:read'])
 });

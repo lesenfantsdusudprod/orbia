@@ -5,7 +5,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.7.1';
+const ORBIA_VERSION = '0.8.0-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur
@@ -56,9 +56,9 @@ const ROLES = Object.freeze({ ADMIN: 'admin', COLLABORATEUR: 'collaborateur', LE
 
 /** Matrice des droits : tout ce qui n'est pas listé est refusé. */
 const ROLE_PERMISSIONS = Object.freeze({
-  admin: Object.freeze(['session:read', 'company:read', 'company:write', 'users:manage', 'logs:read', 'logs:write', 'storage:manage', 'bank:read', 'bank:import', 'documents:read', 'documents:write', 'documents:validate']),
-  collaborateur: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'documents:write']),
-  lecture: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read'])
+  admin: Object.freeze(['session:read', 'company:read', 'company:write', 'users:manage', 'logs:read', 'logs:write', 'storage:manage', 'bank:read', 'bank:import', 'documents:read', 'documents:write', 'documents:validate', 'bank:match', 'ledger:read', 'ledger:write', 'ledger:validate']),
+  collaborateur: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'documents:write', 'ledger:read']),
+  lecture: Object.freeze(['session:read', 'company:read', 'logs:write', 'bank:read', 'documents:read', 'ledger:read'])
 });
 
 // ===== 01_Errors.gs =====
@@ -99,7 +99,7 @@ function withLock_(fn, waitMs) {
  * Schéma du classeur. Pour une évolution : ajouter des colonnes À LA FIN, puis
  * incrémenter SCHEMA_VERSION. Une colonne existante n'est jamais renommée.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const SCHEMA = Object.freeze({
   Settings: ['key', 'value', 'updatedAt'],
@@ -108,11 +108,11 @@ const SCHEMA = Object.freeze({
   BankTransactions: ['id', 'sourceId', 'operationDate', 'valueDate', 'rawLabel', 'amountCents', 'currency', 'account', 'status', 'importId', 'balanceCents'],
   Documents: ['id', 'driveFileId', 'sha256', 'type', 'supplier', 'date', 'invoiceNumber', 'netCents', 'vatCents', 'grossCents', 'ocrStatus', 'validationStatus', 'fileName', 'mimeType', 'uploadedBy', 'uploadedAt'],
   DocumentVATLines: ['documentId', 'netCents', 'rate', 'vatCents', 'treatment', 'chargeability', 'deductibility', 'justification'],
-  Matches: ['id', 'transactionId', 'documentId', 'amountCents', 'method', 'score', 'validatedBy'],
+  Matches: ['id', 'transactionId', 'documentId', 'amountCents', 'method', 'score', 'validatedBy', 'status', 'createdAt', 'reason'],
   Projects: ['id', 'name', 'status', 'budgetCents', 'startDate', 'endDate', 'active'],
   Allocations: ['id', 'sourceId', 'projectId', 'amountCents', 'percent', 'rule', 'validation'],
   ChartOfAccounts: ['account', 'label', 'type', 'version', 'active'],
-  JournalEntries: ['id', 'journal', 'date', 'documentRef', 'label', 'status', 'author', 'createdAt', 'period'],
+  JournalEntries: ['id', 'journal', 'date', 'documentRef', 'label', 'status', 'author', 'createdAt', 'period', 'number', 'reversalOf', 'validatedBy', 'validatedAt'],
   JournalLines: ['entryId', 'account', 'debitCents', 'creditCents', 'documentRef', 'projectId'],
   VATPeriods: ['period', 'status', 'figures', 'checks', 'validatedAt', 'filingProof'],
   Expenses: ['id', 'beneficiary', 'reason', 'date', 'status', 'documents'],
@@ -1221,6 +1221,394 @@ const ExtractionService = {
   }
 };
 
+// ===== 18_MatchService.gs =====
+/**
+ * Rapprochement entre opérations bancaires et documents validés.
+ * Orbia propose, l'administrateur confirme. Un rapprochement n'est jamais effacé :
+ * il est annulé avec un motif. Plusieurs documents par paiement et plusieurs
+ * paiements par document sont possibles, sans dépasser aucun des deux montants.
+ */
+const PAY_OUT_TYPES = Object.freeze(['facture_recue', 'recu', 'note_de_frais']);
+const PAY_IN_TYPES = Object.freeze(['facture_emise', 'avoir']);
+
+function setCell_(sheetName, row, column, value) {
+  bankSheet_(sheetName).getRange(row, SCHEMA[sheetName].indexOf(column) + 1, 1, 1).setValues([[safeCell_(value)]]);
+}
+
+function plainWords_(text) {
+  return String(text || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+}
+
+function daysBetween_(a, b) {
+  return Math.abs(new Date(String(a).slice(0, 10) + 'T00:00:00Z') - new Date(String(b).slice(0, 10) + 'T00:00:00Z')) / 86400000;
+}
+
+const MatchService = {
+  active_() {
+    return readTable_(bankSheet_('Matches'), SCHEMA.Matches).filter((m) => m.status !== 'annule');
+  },
+
+  allocated_(matches, key, id) {
+    return matches.filter((m) => m[key] === id).reduce((s, m) => s + Number(m.amountCents), 0);
+  },
+
+  transaction_(id) {
+    const all = BankService.transactions_();
+    const index = all.findIndex((t) => t.id === id);
+    if (typeof id !== 'string' || index < 0) throw ERR.validation('Cette opération est introuvable.');
+    return { tx: all[index], row: index + 2 };
+  },
+
+  refreshStatus_(transactionId) {
+    const { tx, row } = this.transaction_(transactionId);
+    const used = this.allocated_(this.active_(), 'transactionId', transactionId);
+    const total = Math.abs(Number(tx.amountCents));
+    const status = used === 0 ? 'non_rapproche' : used >= total ? 'rapproche' : 'partiel';
+    setCell_('BankTransactions', row, 'status', status);
+    return status;
+  },
+
+  /** Score sur 100 : montant, proximité de date, fournisseur et numéro retrouvés dans le libellé. */
+  score_(tx, doc, docRemaining, txRemaining) {
+    let score = 0;
+    if (docRemaining === txRemaining) score += 50;
+    else if (Number(doc.grossCents) === Math.abs(Number(tx.amountCents))) score += 40;
+    if (doc.date) score += Math.max(0, 25 - Math.floor(daysBetween_(doc.date, tx.operationDate) / 3));
+    const label = plainWords_(tx.rawLabel);
+    if (plainWords_(doc.supplier).some((w) => label.indexOf(w) >= 0)) score += 20;
+    if (doc.invoiceNumber && String(tx.rawLabel).toLowerCase().indexOf(String(doc.invoiceNumber).toLowerCase()) >= 0) score += 5;
+    return Math.min(score, 100);
+  },
+
+  forTransaction(transactionId) {
+    const { tx } = this.transaction_(transactionId);
+    const matches = this.active_();
+    const docs = DocumentService.all_();
+    const txRemaining = Math.abs(Number(tx.amountCents)) - this.allocated_(matches, 'transactionId', tx.id);
+    const allowed = Number(tx.amountCents) < 0 ? PAY_OUT_TYPES : PAY_IN_TYPES;
+    const linked = matches.filter((m) => m.transactionId === tx.id).map((m) => {
+      const doc = docs.find((d) => d.id === m.documentId) || {};
+      return { id: m.id, documentId: m.documentId, supplier: doc.supplier || doc.fileName || m.documentId, amountCents: Number(m.amountCents) };
+    });
+    const suggestions = txRemaining <= 0 ? [] : docs
+      .filter((d) => d.validationStatus === 'valide' && allowed.indexOf(d.type) >= 0 && d.grossCents !== '')
+      .map((d) => {
+        const remaining = Number(d.grossCents) - this.allocated_(matches, 'documentId', d.id);
+        return { documentId: d.id, supplier: d.supplier, date: d.date, invoiceNumber: d.invoiceNumber, grossCents: Number(d.grossCents), remainingCents: remaining, score: this.score_(tx, d, remaining, txRemaining) };
+      })
+      .filter((d) => d.remainingCents > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6);
+    return { remainingCents: txRemaining, linked, suggestions };
+  },
+
+  confirm_(data, actor) {
+    const { tx } = this.transaction_(data.transactionId);
+    const { doc } = DocumentService.find_(data.documentId);
+    if (doc.validationStatus !== 'valide') throw ERR.validation('Validez d’abord ce document.');
+    const allowed = Number(tx.amountCents) < 0 ? PAY_OUT_TYPES : PAY_IN_TYPES;
+    if (allowed.indexOf(doc.type) < 0) throw ERR.validation(Number(tx.amountCents) < 0 ? 'Une sortie d’argent se relie à une facture reçue, un reçu ou une note de frais.' : 'Une entrée d’argent se relie à une facture émise ou à un avoir.');
+    const amount = moneyField_(data.amount, 'Montant');
+    if (amount === '' || amount <= 0) throw ERR.validation('Montant : indiquez un montant positif.');
+    const matches = this.active_();
+    const txRemaining = Math.abs(Number(tx.amountCents)) - this.allocated_(matches, 'transactionId', tx.id);
+    const docRemaining = Number(doc.grossCents) - this.allocated_(matches, 'documentId', doc.id);
+    if (amount > txRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à rapprocher sur l’opération.');
+    if (amount > docRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à payer sur le document.');
+    const sheet = bankSheet_('Matches');
+    const match = {
+      id: 'm_' + Utilities.getUuid().replace(/-/g, '').slice(0, 16),
+      transactionId: tx.id, documentId: doc.id, amountCents: amount,
+      method: data.score ? 'suggestion' : 'manuel', score: Number(data.score) || '',
+      validatedBy: actor, status: 'actif', createdAt: new Date().toISOString(), reason: ''
+    };
+    sheet.getRange(sheet.getLastRow() + 1, 1, 1, SCHEMA.Matches.length).setValues([SCHEMA.Matches.map((c) => safeCell_(match[c]))]);
+    match.transactionStatus = this.refreshStatus_(tx.id);
+    return match;
+  },
+
+  cancel_(id, reason) {
+    const all = readTable_(bankSheet_('Matches'), SCHEMA.Matches);
+    const index = all.findIndex((m) => m.id === id && m.status !== 'annule');
+    if (typeof id !== 'string' || index < 0) throw ERR.validation('Ce rapprochement est introuvable.');
+    if (LedgerService.hasEntryFor_('match:' + id)) throw ERR.validation('Une écriture comptable utilise ce rapprochement : contrepassez-la d’abord.');
+    setCell_('Matches', index + 2, 'status', 'annule');
+    setCell_('Matches', index + 2, 'reason', reason);
+    this.refreshStatus_(all[index].transactionId);
+    return all[index];
+  }
+};
+
+// ===== 19_LedgerService.gs =====
+/**
+ * Moteur comptable en partie double. Montants en centimes entiers.
+ * Brouillon → validé : une écriture validée reçoit un numéro définitif et ne change
+ * plus. Toute correction passe par une contrepassation, elle-même tracée.
+ * Les propositions automatiques restent des brouillons à contrôler.
+ */
+const LEDGER_JOURNALS = Object.freeze({ BQ: 'Banque', AC: 'Achats', VE: 'Ventes', OD: 'Opérations diverses' });
+const CHART_VERSION = 'PCG-orbia-1';
+const CHART_SEED = Object.freeze([
+  ['101', 'Capital'], ['164', 'Emprunts auprès des établissements de crédit'], ['2183', 'Matériel de bureau et informatique'],
+  ['401', 'Fournisseurs'], ['411', 'Clients'], ['421', 'Personnel, rémunérations dues'], ['431', 'Sécurité sociale'],
+  ['44551', 'TVA à décaisser'], ['44562', 'TVA déductible sur immobilisations'], ['44566', 'TVA déductible sur autres biens et services'],
+  ['44567', 'Crédit de TVA à reporter'], ['44571', 'TVA collectée'], ['455', 'Associés, comptes courants'],
+  ['467', 'Autres comptes débiteurs ou créditeurs'], ['471', 'Compte d’attente'], ['512', 'Banque'], ['580', 'Virements internes'],
+  ['604', 'Achats d’études et prestations de services'], ['6061', 'Fournitures non stockables'], ['6064', 'Fournitures administratives'],
+  ['611', 'Sous-traitance générale'], ['613', 'Locations'], ['616', 'Primes d’assurance'], ['622', 'Honoraires'],
+  ['623', 'Publicité, publications'], ['6251', 'Voyages et déplacements'], ['6256', 'Missions'], ['6257', 'Réceptions'],
+  ['626', 'Frais postaux et télécommunications'], ['627', 'Services bancaires'], ['641', 'Rémunérations du personnel'],
+  ['645', 'Charges de sécurité sociale'], ['6811', 'Dotations aux amortissements'], ['706', 'Prestations de services'],
+  ['7088', 'Produits des activités annexes'], ['74', 'Subventions d’exploitation'], ['758', 'Produits divers de gestion courante']
+]);
+
+function accountType_(number) {
+  const first = String(number)[0];
+  return first === '6' ? 'charge' : first === '7' ? 'produit' : 'bilan';
+}
+
+const ledgerReady_ = () => Boolean(storageProps_().getProperty(PROP.SPREADSHEET_ID));
+
+const LedgerService = {
+  accounts() {
+    if (!ledgerReady_()) return [];
+    const sheet = bankSheet_('ChartOfAccounts');
+    let rows = readTable_(sheet, SCHEMA.ChartOfAccounts);
+    if (!rows.length) {
+      const seed = CHART_SEED.map(([a, l]) => [a, l, accountType_(a), CHART_VERSION, true].map(safeCell_));
+      sheet.getRange(2, 1, seed.length, SCHEMA.ChartOfAccounts.length).setValues(seed);
+      rows = readTable_(sheet, SCHEMA.ChartOfAccounts);
+    }
+    return rows.map((r) => ({ account: String(r.account), label: r.label, type: r.type, active: r.active === true || r.active === 'TRUE' || r.active === 'true' }))
+      .sort((a, b) => (a.account < b.account ? -1 : 1));
+  },
+
+  addAccount_(data) {
+    const account = cleanString_(data.account, 'Numéro de compte', 8);
+    if (!/^[1-7]\d{1,7}$/.test(account)) throw ERR.validation('Numéro de compte : 2 à 8 chiffres, commençant par 1 à 7.');
+    const label = cleanString_(data.label, 'Intitulé', 80);
+    if (!label) throw ERR.validation('Indiquez l’intitulé du compte.');
+    if (this.accounts().some((a) => a.account === account)) throw ERR.validation('Ce compte existe déjà.');
+    const sheet = bankSheet_('ChartOfAccounts');
+    sheet.getRange(sheet.getLastRow() + 1, 1, 1, SCHEMA.ChartOfAccounts.length).setValues([[account, label, accountType_(account), CHART_VERSION, true].map(safeCell_)]);
+    return { account, label };
+  },
+
+  rawEntries_() {
+    return readTable_(bankSheet_('JournalEntries'), SCHEMA.JournalEntries);
+  },
+
+  rawLines_() {
+    return readTable_(bankSheet_('JournalLines'), SCHEMA.JournalLines).map((l) => Object.assign(l, { account: String(l.account), debitCents: Number(l.debitCents) || 0, creditCents: Number(l.creditCents) || 0 }));
+  },
+
+  hasEntryFor_(ref) {
+    return this.rawEntries_().some((e) => e.documentRef === ref && e.status !== 'abandonne');
+  },
+
+  /** Contrôles communs : comptes connus, une seule colonne par ligne, débit = crédit. */
+  checkLines_(lines) {
+    if (!Array.isArray(lines) || lines.length < 2 || lines.length > 50) throw ERR.validation('Une écriture compte de 2 à 50 lignes.');
+    const known = {};
+    this.accounts().forEach((a) => { if (a.active) known[a.account] = true; });
+    let debit = 0;
+    let credit = 0;
+    lines.forEach((l, i) => {
+      if (!known[l.account]) throw ERR.validation('Ligne ' + (i + 1) + ' : compte inconnu.');
+      if (!Number.isSafeInteger(l.debitCents) || !Number.isSafeInteger(l.creditCents) || l.debitCents < 0 || l.creditCents < 0 || (l.debitCents > 0) === (l.creditCents > 0)) {
+        throw ERR.validation('Ligne ' + (i + 1) + ' : indiquez soit un débit, soit un crédit.');
+      }
+      debit += l.debitCents;
+      credit += l.creditCents;
+    });
+    if (debit !== credit) throw ERR.validation('Écriture déséquilibrée : débit ' + debit / 100 + ' €, crédit ' + credit / 100 + ' €.');
+  },
+
+  write_(entry, lines) {
+    const entries = bankSheet_('JournalEntries');
+    entries.getRange(entries.getLastRow() + 1, 1, 1, SCHEMA.JournalEntries.length).setValues([SCHEMA.JournalEntries.map((c) => safeCell_(entry[c] === undefined ? '' : entry[c]))]);
+    const sheet = bankSheet_('JournalLines');
+    const values = lines.map((l) => SCHEMA.JournalLines.map((c) => safeCell_(c === 'entryId' ? entry.id : l[c] === undefined ? '' : l[c])));
+    sheet.getRange(sheet.getLastRow() + 1, 1, values.length, SCHEMA.JournalLines.length).setValues(values);
+    return Object.assign({}, entry, { lines });
+  },
+
+  createDraft_(input, actor) {
+    if (!LEDGER_JOURNALS[input.journal]) throw ERR.validation('Journal inconnu.');
+    const date = cleanDate_(input.date, 'Date');
+    if (!date) throw ERR.validation('Indiquez la date.');
+    const label = cleanString_(input.label, 'Libellé', 120);
+    if (!label) throw ERR.validation('Indiquez le libellé.');
+    this.checkLines_(input.lines);
+    const entry = {
+      id: 'e_' + Utilities.getUuid().replace(/-/g, '').slice(0, 16), journal: input.journal, date, documentRef: input.documentRef || '',
+      label, status: 'brouillon', author: actor, createdAt: new Date().toISOString(), period: date.slice(0, 7), number: '', reversalOf: input.reversalOf || ''
+    };
+    return this.write_(entry, input.lines.map((l) => ({ account: l.account, debitCents: l.debitCents, creditCents: l.creditCents, documentRef: input.documentRef || '' })));
+  },
+
+  createFromInput_(data, actor) {
+    const lines = (Array.isArray(data.lines) ? data.lines : []).slice(0, 50).map((l, i) => {
+      const line = asPlainObject_(l);
+      const debit = moneyField_(line.debit, 'Ligne ' + (i + 1) + ', débit');
+      const credit = moneyField_(line.credit, 'Ligne ' + (i + 1) + ', crédit');
+      return { account: cleanString_(line.account, 'Compte', 8), debitCents: debit === '' ? 0 : debit, creditCents: credit === '' ? 0 : credit };
+    });
+    return this.createDraft_({ journal: data.journal, date: data.date, label: data.label, lines }, actor);
+  },
+
+  /** Brouillon issu d'un document validé, ou d'un rapprochement. Jamais deux fois pour la même pièce. */
+  propose_(data, actor) {
+    if (data.documentId) {
+      const { doc } = DocumentService.find_(data.documentId);
+      if (doc.validationStatus !== 'valide') throw ERR.validation('Validez d’abord ce document.');
+      if (this.hasEntryFor_(doc.id)) throw ERR.validation('Une écriture existe déjà pour ce document.');
+      const gross = Number(doc.grossCents);
+      const vat = doc.vatCents === '' ? 0 : Number(doc.vatCents);
+      const net = doc.netCents === '' ? gross - vat : Number(doc.netCents);
+      if (net + vat !== gross) throw ERR.validation('HT + TVA ne correspond pas au TTC.');
+      const label = (doc.supplier + (doc.invoiceNumber ? ' ' + doc.invoiceNumber : '')).slice(0, 120);
+      const side = (account, cents, isDebit) => (cents ? [{ account, debitCents: isDebit ? cents : 0, creditCents: isDebit ? 0 : cents }] : []);
+      if (doc.type === 'facture_recue' || doc.type === 'recu' || doc.type === 'note_de_frais') {
+        const charge = cleanString_(data.chargeAccount, 'Compte de charge', 8) || '6064';
+        if (accountType_(charge) !== 'charge' && charge !== '2183') throw ERR.validation('Choisissez un compte de charge (classe 6).');
+        return this.createDraft_({ journal: 'AC', date: doc.date, label, documentRef: doc.id, lines: [...side(charge, net, true), ...side('44566', vat, true), ...side('401', gross, false)] }, actor);
+      }
+      if (doc.type === 'facture_emise') {
+        const product = cleanString_(data.productAccount, 'Compte de produit', 8) || '706';
+        if (accountType_(product) !== 'produit') throw ERR.validation('Choisissez un compte de produit (classe 7).');
+        return this.createDraft_({ journal: 'VE', date: doc.date, label, documentRef: doc.id, lines: [...side('411', gross, true), ...side(product, net, false), ...side('44571', vat, false)] }, actor);
+      }
+      throw ERR.validation('Ce type de document se comptabilise à la main.');
+    }
+    const match = MatchService.active_().find((m) => m.id === data.matchId);
+    if (!match) throw ERR.validation('Ce rapprochement est introuvable.');
+    const ref = 'match:' + match.id;
+    if (this.hasEntryFor_(ref)) throw ERR.validation('Une écriture existe déjà pour ce paiement.');
+    const { tx } = MatchService.transaction_(match.transactionId);
+    const cents = Number(match.amountCents);
+    const out = Number(tx.amountCents) < 0;
+    const third = out ? '401' : '411';
+    return this.createDraft_({
+      journal: 'BQ', date: String(tx.operationDate), label: String(tx.rawLabel).slice(0, 120), documentRef: ref,
+      lines: [{ account: out ? third : '512', debitCents: cents, creditCents: 0 }, { account: out ? '512' : third, debitCents: 0, creditCents: cents }]
+    }, actor);
+  },
+
+  find_(id) {
+    const all = this.rawEntries_();
+    const index = all.findIndex((e) => e.id === id);
+    if (typeof id !== 'string' || index < 0) throw ERR.validation('Cette écriture est introuvable.');
+    return { entry: all[index], row: index + 2, all };
+  },
+
+  validate_(id, actor) {
+    const { entry, row, all } = this.find_(id);
+    if (entry.status !== 'brouillon') throw ERR.validation('Seul un brouillon peut être validé.');
+    const lines = this.rawLines_().filter((l) => l.entryId === id);
+    this.checkLines_(lines);
+    const year = String(entry.date).slice(0, 4);
+    const prefix = entry.journal + year + '-';
+    const count = all.filter((e) => String(e.number).indexOf(prefix) === 0).length;
+    const number = prefix + ('000' + (count + 1)).slice(-4);
+    setCell_('JournalEntries', row, 'status', 'valide');
+    setCell_('JournalEntries', row, 'number', number);
+    setCell_('JournalEntries', row, 'validatedBy', actor);
+    setCell_('JournalEntries', row, 'validatedAt', new Date().toISOString());
+    return Object.assign({}, entry, { status: 'valide', number });
+  },
+
+  discard_(id) {
+    const { entry, row } = this.find_(id);
+    if (entry.status !== 'brouillon') throw ERR.validation('Une écriture validée se corrige par contrepassation.');
+    setCell_('JournalEntries', row, 'status', 'abandonne');
+    return entry;
+  },
+
+  reverse_(id, reason, actor) {
+    const { entry, all } = this.find_(id);
+    if (entry.status !== 'valide') throw ERR.validation('Seule une écriture validée se contrepasse.');
+    if (all.some((e) => e.reversalOf === id && e.status !== 'abandonne')) throw ERR.validation('Cette écriture est déjà contrepassée.');
+    const lines = this.rawLines_().filter((l) => l.entryId === id).map((l) => ({ account: l.account, debitCents: l.creditCents, creditCents: l.debitCents }));
+    const today = Utilities.formatDate(new Date(), 'Europe/Paris', 'yyyy-MM-dd');
+    const draft = this.createDraft_({ journal: entry.journal, date: today, label: ('Contrepassation ' + entry.number + ' : ' + reason).slice(0, 120), documentRef: 'contrepassation:' + id, reversalOf: id, lines }, actor);
+    const done = this.validate_(draft.id, actor);
+    return Object.assign(done, { reversalOf: entry.number });
+  },
+
+  entries() {
+    if (!ledgerReady_()) return { ready: false, entries: [] };
+    const lines = this.rawLines_();
+    const list = this.rawEntries_().filter((e) => e.status !== 'abandonne').reverse().slice(0, 200);
+    const reversed = {};
+    list.forEach((e) => { if (e.reversalOf) reversed[e.reversalOf] = true; });
+    return {
+      entries: list.map((e) => ({
+        id: e.id, journal: e.journal, date: String(e.date), label: e.label, status: e.status, number: e.number,
+        documentRef: e.documentRef, reversed: Boolean(reversed[e.id]),
+        lines: lines.filter((l) => l.entryId === e.id).map((l) => ({ account: l.account, debitCents: l.debitCents, creditCents: l.creditCents }))
+      }))
+    };
+  },
+
+  /** Pièces validées et paiements rapprochés qui n'ont pas encore d'écriture. */
+  todo() {
+    if (!storageProps_().getProperty(PROP.SPREADSHEET_ID)) return { ready: false, documents: [], payments: [] };
+    const used = {};
+    this.rawEntries_().forEach((e) => { if (e.status !== 'abandonne') used[e.documentRef] = true; });
+    const documents = DocumentService.all_()
+      .filter((d) => d.validationStatus === 'valide' && !used[d.id] && ['facture_recue', 'recu', 'note_de_frais', 'facture_emise'].indexOf(d.type) >= 0)
+      .map((d) => ({ id: d.id, type: d.type, supplier: d.supplier, date: d.date, grossCents: Number(d.grossCents) }));
+    const txs = {};
+    BankService.transactions_().forEach((t) => { txs[t.id] = t; });
+    const payments = MatchService.active_().filter((m) => !used['match:' + m.id] && txs[m.transactionId]).map((m) => ({
+      id: m.id, date: String(txs[m.transactionId].operationDate), label: txs[m.transactionId].rawLabel, amountCents: Number(m.amountCents) * (Number(txs[m.transactionId].amountCents) < 0 ? -1 : 1)
+    }));
+    return { ready: true, documents, payments };
+  },
+
+  /** Écritures validées, contrepassations comprises, dans la période. */
+  postedLines_(from, to) {
+    const valid = {};
+    this.rawEntries_().forEach((e) => {
+      const date = String(e.date);
+      if (e.status === 'valide' && (!from || date >= from) && (!to || date <= to)) valid[e.id] = e;
+    });
+    return this.rawLines_().filter((l) => valid[l.entryId]).map((l) => Object.assign(l, { entry: valid[l.entryId] }));
+  },
+
+  balance(data) {
+    if (!ledgerReady_()) return { rows: [], debitCents: 0, creditCents: 0, balanced: true };
+    const from = cleanDate_(data.from, 'Du');
+    const to = cleanDate_(data.to, 'Au');
+    const labels = {};
+    this.accounts().forEach((a) => { labels[a.account] = a.label; });
+    const totals = {};
+    this.postedLines_(from, to).forEach((l) => {
+      const t = totals[l.account] || (totals[l.account] = { account: l.account, label: labels[l.account] || '', debitCents: 0, creditCents: 0 });
+      t.debitCents += l.debitCents;
+      t.creditCents += l.creditCents;
+    });
+    const rows = Object.keys(totals).sort().map((k) => Object.assign(totals[k], { balanceCents: totals[k].debitCents - totals[k].creditCents }));
+    const debit = rows.reduce((s, r) => s + r.debitCents, 0);
+    const credit = rows.reduce((s, r) => s + r.creditCents, 0);
+    return { rows, debitCents: debit, creditCents: credit, balanced: debit === credit };
+  },
+
+  accountLedger(data) {
+    const account = cleanString_(data.account, 'Compte', 8);
+    let running = 0;
+    const lines = this.postedLines_(cleanDate_(data.from, 'Du'), cleanDate_(data.to, 'Au'))
+      .filter((l) => l.account === account)
+      .sort((a, b) => (String(a.entry.date) + a.entry.number < String(b.entry.date) + b.entry.number ? -1 : 1))
+      .map((l) => {
+        running += l.debitCents - l.creditCents;
+        return { date: String(l.entry.date), number: l.entry.number, label: l.entry.label, debitCents: l.debitCents, creditCents: l.creditCents, balanceCents: running };
+      });
+    return { account, lines };
+  }
+};
+
 // ===== 20_Auth.gs =====
 /**
  * Authentification : chaque appel porte un jeton d'identité Google, vérifié ici.
@@ -1605,6 +1993,114 @@ const ACTIONS = Object.freeze({
       LogRepository.append({ level: 'audit', code: 'ACCESS_REJECTED', action: ctx.action, actor: ctx.user.email, message: 'Demande refusée : ' + email + '.', correlationId: ctx.correlationId });
       return { ok: true };
     }
+  },
+
+  'match.suggest': {
+    permission: 'bank:read',
+    run: (payload) => MatchService.forTransaction(asPlainObject_(payload).transactionId)
+  },
+
+  'match.confirm': {
+    permission: 'bank:match',
+    run: (payload, ctx) => {
+      const match = withLock_(() => MatchService.confirm_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'MATCH_CONFIRMED', action: ctx.action, actor: ctx.user.email, message: 'Opération ' + match.transactionId + ' reliée à ' + match.documentId + ' pour ' + match.amountCents + ' centimes.', correlationId: ctx.correlationId });
+      return { match };
+    }
+  },
+
+  'match.cancel': {
+    permission: 'bank:match',
+    run: (payload, ctx) => {
+      const data = asPlainObject_(payload);
+      const reason = cleanString_(data.reason, 'Motif', 200);
+      if (!reason) throw ERR.validation('Indiquez le motif.');
+      const match = withLock_(() => MatchService.cancel_(data.id, reason), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'MATCH_CANCELLED', action: ctx.action, actor: ctx.user.email, message: 'Rapprochement ' + match.id + ' annulé. Motif : ' + reason, correlationId: ctx.correlationId });
+      return { match };
+    }
+  },
+
+  'ledger.accounts': {
+    permission: 'ledger:read',
+    run: () => ({ accounts: LedgerService.accounts() })
+  },
+
+  'ledger.addAccount': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const account = withLock_(() => LedgerService.addAccount_(asPlainObject_(payload)), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ACCOUNT_ADDED', action: ctx.action, actor: ctx.user.email, message: 'Compte ajouté : ' + account.account + ' ' + account.label + '.', correlationId: ctx.correlationId });
+      return { account };
+    }
+  },
+
+  'ledger.todo': {
+    permission: 'ledger:read',
+    run: () => LedgerService.todo()
+  },
+
+  'ledger.entries': {
+    permission: 'ledger:read',
+    run: () => LedgerService.entries()
+  },
+
+  'ledger.createDraft': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.createFromInput_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.propose': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.propose_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon proposé ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.validate': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.validate_(asPlainObject_(payload).id, ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_VALIDATED', action: ctx.action, actor: ctx.user.email, message: 'Écriture ' + entry.number + ' validée.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.discard': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.discard_(asPlainObject_(payload).id), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DISCARDED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon abandonné : ' + entry.id + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.reverse': {
+    permission: 'ledger:validate',
+    run: (payload, ctx) => {
+      const data = asPlainObject_(payload);
+      const reason = cleanString_(data.reason, 'Motif', 200);
+      if (!reason) throw ERR.validation('Indiquez le motif de la contrepassation.');
+      const entry = withLock_(() => LedgerService.reverse_(data.id, reason, ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_REVERSED', action: ctx.action, actor: ctx.user.email, message: 'Contrepassation ' + entry.number + ' de ' + entry.reversalOf + '. Motif : ' + reason, correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
+  'ledger.balance': {
+    permission: 'ledger:read',
+    run: (payload) => LedgerService.balance(asPlainObject_(payload))
+  },
+
+  'ledger.account': {
+    permission: 'ledger:read',
+    run: (payload) => LedgerService.accountLedger(asPlainObject_(payload))
   },
 
   'logs.list': {

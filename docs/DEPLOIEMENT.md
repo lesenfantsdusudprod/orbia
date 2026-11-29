@@ -128,3 +128,17 @@ Chaque société a son propre serveur Apps Script, dans le compte Google de son 
 - Lien d'invitation : **Réglages > Utilisateurs**.
 - Création guidée : `creer-societe.html`.
 - Chaque mise à jour du code se fait sur chaque serveur.
+
+## A5 et A8 (0.8.0)
+
+| Test | Résultat attendu |
+|---|---|
+| **Banque**, toucher une opération | Documents validés proposés, avec un taux de confiance |
+| Relier un virement de 1 000 € à deux factures de 600 € et 400 € | Opération « Rapprochée » |
+| Annuler un rapprochement sans motif | Refus |
+| **Comptabilité > À comptabiliser** | Brouillons proposés depuis les factures et paiements |
+| Créer une écriture déséquilibrée | Refus |
+| Valider puis contrepasser | Numéro définitif, contrepassation tracée, soldes à zéro |
+| **Balance** | « Débit = crédit » |
+
+Les écritures sont préparatoires : à faire vérifier avant tout usage officiel. Le FEC arrive avec A10.
