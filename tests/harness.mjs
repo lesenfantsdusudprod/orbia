@@ -21,6 +21,7 @@ export function createBackend({ props = {} } = {}) {
     getProperty: (k) => (k in store ? store[k] : null),
     setProperty: (k, v) => { store[k] = String(v); },
     setProperties: (o) => { for (const k in o) store[k] = String(o[k]); },
+    deleteProperty: (k) => { delete store[k]; },
     getProperties: () => ({ ...store })
   };
   const sandbox = {

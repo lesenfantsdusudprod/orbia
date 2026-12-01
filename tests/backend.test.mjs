@@ -180,7 +180,7 @@ test('journal : jetons masqués, texte tronqué, journal circulaire', () => {
   assert.equal(entry.source, 'client');
   for (let i = 0; i < 120; i++) b.call(ADMIN, 'logs.client', { where: 'test', message: 'n' + i });
   const entries = b.call(ADMIN, 'logs.list').data.entries;
-  assert.equal(entries.length, 100);
+  assert.equal(entries.length, 30);
   assert.equal(entries[0].message, 'n119');
 });
 
@@ -802,4 +802,13 @@ test('A8 : droits par rôle', () => {
   assert.equal(b.call('collab@example.test', 'ledger.balance', {}).ok, true);
   const id = b.call(ADMIN, 'ledger.createDraft', { journal: 'OD', date: '2026-10-01', label: 'x', lines }).data.entry.id;
   assert.equal(code(b.call('collab@example.test', 'ledger.validate', { id })), 'FORBIDDEN');
+});
+
+test('Installation : journal allégé et adresse du serveur enregistrée automatiquement', () => {
+  const b = createBackend({ props: { ORBIA_PUBLIC_URL: '' } });
+  for (let i = 0; i < 100; i++) b.store['ORBIA_LOG_' + i] = '{}';
+  b.state.serviceUrl = 'https://script.google.com/macros/u/3/s/AKfycbTESTserverIdentifier0123/exec';
+  b.sandbox.orbiaCheckSetup();
+  assert.equal(Object.keys(b.store).filter((k) => k.startsWith('ORBIA_LOG_')).length, 30);
+  assert.equal(b.store.ORBIA_PUBLIC_URL, 'https://script.google.com/macros/s/AKfycbTESTserverIdentifier0123/exec');
 });

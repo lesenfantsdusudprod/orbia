@@ -3,7 +3,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.8.0-a8';
+const ORBIA_VERSION = '0.8.1-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur
@@ -39,7 +39,7 @@ const LIMITS = Object.freeze({
   MAX_CSV_ROWS: 20000,
   CSV_ERRORS_LISTED: 20,
   CSV_ALERT_WINDOW_SECONDS: 21600,
-  LOG_SLOTS: 100,
+  LOG_SLOTS: 30,
   LOG_MESSAGE_CHARS: 500,
   TOKEN_CACHE_SECONDS: 300,
   CLOCK_SKEW_SECONDS: 30,

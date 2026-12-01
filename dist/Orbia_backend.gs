@@ -5,7 +5,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.8.0-a8';
+const ORBIA_VERSION = '0.8.1-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur
@@ -41,7 +41,7 @@ const LIMITS = Object.freeze({
   MAX_CSV_ROWS: 20000,
   CSV_ERRORS_LISTED: 20,
   CSV_ALERT_WINDOW_SECONDS: 21600,
-  LOG_SLOTS: 100,
+  LOG_SLOTS: 30,
   LOG_MESSAGE_CHARS: 500,
   TOKEN_CACHE_SECONDS: 300,
   CLOCK_SKEW_SECONDS: 30,
@@ -2188,6 +2188,17 @@ function orbiaCheckSetup() {
   DriveApp.createFolder('Orbia - test d\u2019autorisation').setTrashed(true);
   ScriptApp.getProjectTriggers();
   DriveApp.getFileById(SpreadsheetApp.create('Orbia - test d\u2019autorisation').getId()).setTrashed(true);
+  // Le journal complet est dans le classeur : on ne garde que les 30 derniers ici,
+  // pour que la liste des propriétés reste modifiable dans l'éditeur.
+  Object.keys(props.getProperties()).forEach((key) => {
+    const slot = key.indexOf(PROP.LOG_PREFIX) === 0 ? Number(key.slice(PROP.LOG_PREFIX.length)) : -1;
+    if (slot >= LIMITS.LOG_SLOTS) props.deleteProperty(key);
+  });
+  if (!props.getProperty(PROP.PUBLIC_URL)) {
+    const url = serverUrl_();
+    if (/\/exec$/.test(url)) props.setProperty(PROP.PUBLIC_URL, url);
+  }
+  console.log('Adresse du serveur : ' + (props.getProperty(PROP.PUBLIC_URL) || 'introuvable, déployez d\u2019abord le projet'));
   const admin = props.getProperty(PROP.BOOTSTRAP_ADMIN) || ownerEmail_();
   if (!admin) {
     console.log('Administrateur introuvable : ajoutez la propriété ' + PROP.BOOTSTRAP_ADMIN + '.');
