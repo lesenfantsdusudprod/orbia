@@ -327,13 +327,14 @@ const BankService = {
     if (!storageProps_().getProperty(PROP.SPREADSHEET_ID)) return { ready: false, items: [], total: 0, imports: [] };
     const limit = Math.min(Math.max(Number(data.limit) || 50, 1), 200);
     const offset = Math.max(Number(data.offset) || 0, 0);
+    const direct = LedgerService.directRefs_();
     const all = this.transactions_().sort((a, b) => (a.operationDate < b.operationDate ? 1 : a.operationDate > b.operationDate ? -1 : 0));
     const imports = readTable_(bankSheet_('BankImports'), SCHEMA.BankImports).filter((r) => r.status === 'termine').reverse().slice(0, 10)
       .map((r) => ({ fileName: r.fileName, importedAt: r.importedAt, rowCount: r.rowCount, importedBy: r.importedBy }));
     return {
       ready: true,
       total: all.length,
-      items: all.slice(offset, offset + limit).map((t) => ({ id: t.id, date: t.operationDate, label: t.rawLabel, amountCents: t.amountCents, currency: t.currency, status: t.status })),
+      items: all.slice(offset, offset + limit).map((t) => ({ id: t.id, date: t.operationDate, label: t.rawLabel, amountCents: t.amountCents, currency: t.currency, status: direct[t.id] ? 'sans_justificatif' : t.status })),
       imports
     };
   },
@@ -343,6 +344,7 @@ const BankService = {
     const empty = { ready: false, count: 0, balanceCents: null, balanceDate: '', lastImportAt: '', monthInCents: 0, monthOutCents: 0, unmatched: 0, missingMonths: [] };
     if (!storageProps_().getProperty(PROP.SPREADSHEET_ID)) return empty;
     const all = this.transactions_();
+    const direct = LedgerService.directRefs_();
     const month = Utilities.formatDate(new Date(), 'Europe/Paris', 'yyyy-MM');
     const months = {};
     const out = Object.assign({}, empty, { ready: true, count: all.length });
@@ -353,7 +355,7 @@ const BankService = {
       if (key === month) {
         if (t.amountCents >= 0) out.monthInCents += t.amountCents; else out.monthOutCents += -t.amountCents;
       }
-      if (t.status === 'non_rapproche') out.unmatched++;
+      if (t.status === 'non_rapproche' && !direct[t.id]) out.unmatched++;
       if (typeof t.balanceCents === 'number' && t.operationDate >= latest) {
         latest = t.operationDate;
         out.balanceCents = t.balanceCents;

@@ -26,5 +26,7 @@ function orbiaCheckSetup() {
     return;
   }
   console.log('Configuration complète. Version ' + ORBIA_VERSION + '. Premier administrateur : ' + admin + '.');
-  console.log('Étape suivante : Déployer > Nouveau déploiement > Application Web, Exécuter en tant que Moi, Accès Tout le monde.');
+  console.log(props.getProperty(PROP.PUBLIC_URL)
+    ? 'Déjà déployé : pour une mise à jour, Gérer les déploiements, crayon, Nouvelle version.'
+    : 'Étape suivante : Déployer > Nouveau déploiement > Application Web, Exécuter en tant que Moi, Accès Tout le monde.');
 }

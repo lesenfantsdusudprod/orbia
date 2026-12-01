@@ -5,7 +5,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.8.1-a8';
+const ORBIA_VERSION = '0.8.2-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur
@@ -912,13 +912,14 @@ const BankService = {
     if (!storageProps_().getProperty(PROP.SPREADSHEET_ID)) return { ready: false, items: [], total: 0, imports: [] };
     const limit = Math.min(Math.max(Number(data.limit) || 50, 1), 200);
     const offset = Math.max(Number(data.offset) || 0, 0);
+    const direct = LedgerService.directRefs_();
     const all = this.transactions_().sort((a, b) => (a.operationDate < b.operationDate ? 1 : a.operationDate > b.operationDate ? -1 : 0));
     const imports = readTable_(bankSheet_('BankImports'), SCHEMA.BankImports).filter((r) => r.status === 'termine').reverse().slice(0, 10)
       .map((r) => ({ fileName: r.fileName, importedAt: r.importedAt, rowCount: r.rowCount, importedBy: r.importedBy }));
     return {
       ready: true,
       total: all.length,
-      items: all.slice(offset, offset + limit).map((t) => ({ id: t.id, date: t.operationDate, label: t.rawLabel, amountCents: t.amountCents, currency: t.currency, status: t.status })),
+      items: all.slice(offset, offset + limit).map((t) => ({ id: t.id, date: t.operationDate, label: t.rawLabel, amountCents: t.amountCents, currency: t.currency, status: direct[t.id] ? 'sans_justificatif' : t.status })),
       imports
     };
   },
@@ -928,6 +929,7 @@ const BankService = {
     const empty = { ready: false, count: 0, balanceCents: null, balanceDate: '', lastImportAt: '', monthInCents: 0, monthOutCents: 0, unmatched: 0, missingMonths: [] };
     if (!storageProps_().getProperty(PROP.SPREADSHEET_ID)) return empty;
     const all = this.transactions_();
+    const direct = LedgerService.directRefs_();
     const month = Utilities.formatDate(new Date(), 'Europe/Paris', 'yyyy-MM');
     const months = {};
     const out = Object.assign({}, empty, { ready: true, count: all.length });
@@ -938,7 +940,7 @@ const BankService = {
       if (key === month) {
         if (t.amountCents >= 0) out.monthInCents += t.amountCents; else out.monthOutCents += -t.amountCents;
       }
-      if (t.status === 'non_rapproche') out.unmatched++;
+      if (t.status === 'non_rapproche' && !direct[t.id]) out.unmatched++;
       if (typeof t.balanceCents === 'number' && t.operationDate >= latest) {
         latest = t.operationDate;
         out.balanceCents = t.balanceCents;
@@ -1314,6 +1316,7 @@ const MatchService = {
     const txRemaining = Math.abs(Number(tx.amountCents)) - this.allocated_(matches, 'transactionId', tx.id);
     const docRemaining = Number(doc.grossCents) - this.allocated_(matches, 'documentId', doc.id);
     if (amount > txRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à rapprocher sur l’opération.');
+    if (LedgerService.directRefs_()[tx.id]) throw ERR.validation('Cette opération est déjà comptabilisée sans justificatif.');
     if (amount > docRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à payer sur le document.');
     const sheet = bankSheet_('Matches');
     const match = {
@@ -1493,6 +1496,30 @@ const LedgerService = {
       journal: 'BQ', date: String(tx.operationDate), label: String(tx.rawLabel).slice(0, 120), documentRef: ref,
       lines: [{ account: out ? third : '512', debitCents: cents, creditCents: 0 }, { account: out ? '512' : third, debitCents: 0, creditCents: cents }]
     }, actor);
+  },
+
+  /** Opération sans facture (apport, frais bancaires...) : brouillon au journal de banque. */
+  fromTransaction_(data, actor) {
+    const { tx } = MatchService.transaction_(data.transactionId);
+    const ref = 'tx:' + tx.id;
+    if (this.hasEntryFor_(ref)) throw ERR.validation('Une écriture existe déjà pour cette opération.');
+    if (MatchService.active_().some((m) => m.transactionId === tx.id)) throw ERR.validation('Cette opération est reliée à une facture : comptabilisez le paiement depuis Comptabilité.');
+    const account = cleanString_(data.account, 'Compte', 8);
+    if (account === '512') throw ERR.validation('Choisissez le compte de contrepartie, pas la banque.');
+    const cents = Math.abs(Number(tx.amountCents));
+    const out = Number(tx.amountCents) < 0;
+    return this.createDraft_({
+      journal: 'BQ', date: String(tx.operationDate), label: String(tx.rawLabel).slice(0, 120), documentRef: ref,
+      lines: [{ account: out ? account : '512', debitCents: cents, creditCents: 0 }, { account: out ? '512' : account, debitCents: 0, creditCents: cents }]
+    }, actor);
+  },
+
+  /** Opérations comptabilisées sans justificatif (brouillon ou validée). */
+  directRefs_() {
+    const refs = {};
+    if (!ledgerReady_()) return refs;
+    this.rawEntries_().forEach((e) => { if (e.status !== 'abandonne' && String(e.documentRef).indexOf('tx:') === 0) refs[String(e.documentRef).slice(3)] = true; });
+    return refs;
   },
 
   find_(id) {
@@ -2063,6 +2090,15 @@ const ACTIONS = Object.freeze({
     }
   },
 
+  'ledger.fromTransaction': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.fromTransaction_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon sans justificatif ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
   'ledger.validate': {
     permission: 'ledger:validate',
     run: (payload, ctx) => {
@@ -2205,5 +2241,7 @@ function orbiaCheckSetup() {
     return;
   }
   console.log('Configuration complète. Version ' + ORBIA_VERSION + '. Premier administrateur : ' + admin + '.');
-  console.log('Étape suivante : Déployer > Nouveau déploiement > Application Web, Exécuter en tant que Moi, Accès Tout le monde.');
+  console.log(props.getProperty(PROP.PUBLIC_URL)
+    ? 'Déjà déployé : pour une mise à jour, Gérer les déploiements, crayon, Nouvelle version.'
+    : 'Étape suivante : Déployer > Nouveau déploiement > Application Web, Exécuter en tant que Moi, Accès Tout le monde.');
 }

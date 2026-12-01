@@ -338,6 +338,28 @@ const backend = createBackend();
   assert.deepEqual(problems, [], 'console comptabilité');
 }
 
+// Sans justificatif : apport en compte courant depuis la banque
+{
+  const b = createBackend();
+  const A = 'admin@example.test';
+  b.call(A, 'storage.init');
+  b.call(A, 'bank.import', { fileName: 'r.csv', content: 'Date;Libellé;Montant\n02/10/2026;APPORT ASSOCIE;1000,00\n', mapping: { date: 'Date', label: 'Libellé', amount: 'Montant' } });
+  const { page, problems, context } = await session(b, A, PHONE);
+  await page.getByRole('heading', { name: 'Bonjour !' }).waitFor();
+  await page.goto(origin + '#/banque');
+  await page.getByRole('button', { name: 'Rapprocher APPORT ASSOCIE' }).click();
+  await page.getByLabel('Compte de contrepartie').selectOption('455');
+  await page.screenshot({ path: shots + 'sans-justificatif-mobile.png', fullPage: true });
+  await page.getByRole('button', { name: 'Comptabiliser sans justificatif' }).click();
+  await page.getByText('Sans justificatif').first().waitFor();
+  await page.goto(origin + '#/comptabilite');
+  await page.getByText('Brouillons (1)').waitFor();
+  await page.getByRole('button', { name: 'Valider l’écriture' }).click();
+  await page.getByText('BQ2026-0001').waitFor();
+  await context.close();
+  assert.deepEqual(problems, [], 'console sans justificatif');
+}
+
 // Toutes les pages : rendu sans erreur, sans chiffre inventé, sur PC et mobile
 {
   const pages = [['banque', 'Banque & rapprochement'], ['factures', 'Factures & documents'], ['projets', 'Événements'], ['tva', /TVA/], ['deplacements', 'Déplacements & notes de frais'], ['comptabilite', 'Comptabilité'], ['comptabilite/balance', 'Comptabilité'], ['comptabilite/plan', 'Comptabilité']];

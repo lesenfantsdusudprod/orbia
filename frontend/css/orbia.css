@@ -264,3 +264,6 @@ td.num, th.num { text-align: right; }
 tfoot th, tfoot td { font-weight: 700; border-top: 2px solid var(--line); }
 .filters .field { flex: 1 1 140px; }
 .filters > .btn { align-self: end; }
+
+.direct { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--radius-control); background: var(--ivory); }
+.direct .filter { flex: 1 1 200px; }

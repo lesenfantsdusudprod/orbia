@@ -153,6 +153,30 @@ const LedgerService = {
     }, actor);
   },
 
+  /** Opération sans facture (apport, frais bancaires...) : brouillon au journal de banque. */
+  fromTransaction_(data, actor) {
+    const { tx } = MatchService.transaction_(data.transactionId);
+    const ref = 'tx:' + tx.id;
+    if (this.hasEntryFor_(ref)) throw ERR.validation('Une écriture existe déjà pour cette opération.');
+    if (MatchService.active_().some((m) => m.transactionId === tx.id)) throw ERR.validation('Cette opération est reliée à une facture : comptabilisez le paiement depuis Comptabilité.');
+    const account = cleanString_(data.account, 'Compte', 8);
+    if (account === '512') throw ERR.validation('Choisissez le compte de contrepartie, pas la banque.');
+    const cents = Math.abs(Number(tx.amountCents));
+    const out = Number(tx.amountCents) < 0;
+    return this.createDraft_({
+      journal: 'BQ', date: String(tx.operationDate), label: String(tx.rawLabel).slice(0, 120), documentRef: ref,
+      lines: [{ account: out ? account : '512', debitCents: cents, creditCents: 0 }, { account: out ? '512' : account, debitCents: 0, creditCents: cents }]
+    }, actor);
+  },
+
+  /** Opérations comptabilisées sans justificatif (brouillon ou validée). */
+  directRefs_() {
+    const refs = {};
+    if (!ledgerReady_()) return refs;
+    this.rawEntries_().forEach((e) => { if (e.status !== 'abandonne' && String(e.documentRef).indexOf('tx:') === 0) refs[String(e.documentRef).slice(3)] = true; });
+    return refs;
+  },
+
   find_(id) {
     const all = this.rawEntries_();
     const index = all.findIndex((e) => e.id === id);

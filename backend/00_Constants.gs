@@ -3,7 +3,7 @@
  * Aucun secret ni identifiant de ressource ici : tout passe par les propriétés de script.
  * Le dépôt peut être public.
  */
-const ORBIA_VERSION = '0.8.1-a8';
+const ORBIA_VERSION = '0.8.2-a8';
 
 /**
  * Identifiant Google public d'Orbia (il figure aussi dans le site). Une copie du serveur

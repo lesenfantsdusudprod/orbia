@@ -812,3 +812,19 @@ test('Installation : journal allégé et adresse du serveur enregistrée automat
   assert.equal(Object.keys(b.store).filter((k) => k.startsWith('ORBIA_LOG_')).length, 30);
   assert.equal(b.store.ORBIA_PUBLIC_URL, 'https://script.google.com/macros/s/AKfycbTESTserverIdentifier0123/exec');
 });
+
+test('Sans justificatif : apport en compte courant, une seule fois, statut et droits', () => {
+  const { b, d600, out, inc } = a5Setup();
+  b.call(ADMIN, 'users.save', { email: 'collab@example.test', role: 'collaborateur', active: true });
+  assert.equal(code(b.call('collab@example.test', 'ledger.fromTransaction', { transactionId: inc, account: '455' })), 'FORBIDDEN');
+  assert.equal(code(b.call(ADMIN, 'ledger.fromTransaction', { transactionId: inc, account: '512' })), 'VALIDATION');
+  const e = b.call(ADMIN, 'ledger.fromTransaction', { transactionId: inc, account: '455' }).data.entry;
+  assert.deepEqual(e.lines.map((l) => [l.account, l.debitCents, l.creditCents]), [['512', 50000, 0], ['455', 0, 50000]]);
+  assert.equal(code(b.call(ADMIN, 'ledger.fromTransaction', { transactionId: inc, account: '455' })), 'VALIDATION');
+  assert.equal(b.call(ADMIN, 'bank.list').data.items.find((t) => t.id === inc).status, 'sans_justificatif');
+  assert.equal(b.call(ADMIN, 'bank.summary').data.unmatched, 1);
+  b.call(ADMIN, 'match.confirm', { transactionId: out, documentId: d600, amount: '600,00' });
+  assert.equal(code(b.call(ADMIN, 'ledger.fromTransaction', { transactionId: out, account: '627' })), 'VALIDATION');
+  b.call(ADMIN, 'ledger.discard', { id: e.id });
+  assert.equal(b.call(ADMIN, 'bank.list').data.items.find((t) => t.id === inc).status, 'non_rapproche');
+});

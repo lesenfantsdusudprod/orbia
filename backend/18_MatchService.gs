@@ -90,6 +90,7 @@ const MatchService = {
     const txRemaining = Math.abs(Number(tx.amountCents)) - this.allocated_(matches, 'transactionId', tx.id);
     const docRemaining = Number(doc.grossCents) - this.allocated_(matches, 'documentId', doc.id);
     if (amount > txRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à rapprocher sur l’opération.');
+    if (LedgerService.directRefs_()[tx.id]) throw ERR.validation('Cette opération est déjà comptabilisée sans justificatif.');
     if (amount > docRemaining) throw ERR.validation('Ce montant dépasse ce qui reste à payer sur le document.');
     const sheet = bankSheet_('Matches');
     const match = {

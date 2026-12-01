@@ -275,6 +275,15 @@ const ACTIONS = Object.freeze({
     }
   },
 
+  'ledger.fromTransaction': {
+    permission: 'ledger:write',
+    run: (payload, ctx) => {
+      const entry = withLock_(() => LedgerService.fromTransaction_(asPlainObject_(payload), ctx.user.email), LIMITS.STORAGE_LOCK_WAIT_MS);
+      LogRepository.append({ level: 'audit', code: 'ENTRY_DRAFTED', action: ctx.action, actor: ctx.user.email, message: 'Brouillon sans justificatif ' + entry.id + ' : ' + entry.label + '.', correlationId: ctx.correlationId });
+      return { entry };
+    }
+  },
+
   'ledger.validate': {
     permission: 'ledger:validate',
     run: (payload, ctx) => {

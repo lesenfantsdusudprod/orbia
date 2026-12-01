@@ -102,14 +102,14 @@ function opRow(t) {
     h('div', { class: 'row-main' }, h('p', { class: 'row-title' }, t.label), h('p', { class: 'stat-note' }, dayFr(t.date))),
     h('div', { class: 'op-end' },
       h('p', { class: t.amountCents >= 0 ? 'amount-in' : 'amount-out' }, euro(t.amountCents, t.currency)),
-      h('span', { class: `status ${t.status === 'rapproche' ? 'status-ok' : 'status-warn'}` }, TX_STATUS[t.status] || 'À rapprocher')));
+      h('span', { class: `status ${t.status === 'rapproche' || t.status === 'sans_justificatif' ? 'status-ok' : 'status-warn'}` }, TX_STATUS[t.status] || 'À rapprocher')));
 }
 
-const TX_STATUS = { non_rapproche: 'À rapprocher', partiel: 'Partiel', rapproche: 'Rapprochée' };
+const TX_STATUS = { non_rapproche: 'À rapprocher', partiel: 'Partiel', rapproche: 'Rapprochée', sans_justificatif: 'Sans justificatif' };
 const amountText = (cents) => (cents / 100).toFixed(2).replace('.', ',');
 
 /** Opération dépliable : rapprochements existants et suggestions. */
-function txItem(t, canMatch) {
+function txItem(t, canMatch, canBook) {
   const panel = h('div', { class: 'match-panel', hidden: true });
   const reload = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
   async function open() {
@@ -142,10 +142,27 @@ function txItem(t, canMatch) {
             h('span', { class: `status ${d.score >= 70 ? 'status-ok' : 'status-warn'}` }, `Confiance ${d.score} %`)),
           canMatch && h('div', { class: 'row-controls' }, amount, link));
       });
+      let direct = null;
+      if (canBook && t.status === 'sans_justificatif') {
+        direct = h('p', { class: 'muted' }, 'Comptabilisée sans justificatif. Retrouvez l’écriture dans Comptabilité.');
+      } else if (canBook && linked.length === 0) {
+        const { accounts } = await api('ledger.accounts');
+        const COMMON = ['455', '627', '101', '164', '580', '471'];
+        const sorted = [...accounts.filter((a) => a.active && COMMON.includes(a.account)), ...accounts.filter((a) => a.active && !COMMON.includes(a.account) && a.account !== '512')];
+        const select = h('select', { class: 'filter', 'aria-label': 'Compte de contrepartie' }, sorted.map((a) => h('option', { value: a.account }, `${a.account} ${a.label}`)));
+        const go = h('button', { class: 'btn btn-ghost', onclick: async () => {
+          go.disabled = true;
+          try { await api('ledger.fromTransaction', { transactionId: t.id, account: select.value }); reload(); } catch (err) { say(err.message, false); go.disabled = false; }
+        } }, 'Comptabiliser sans justificatif');
+        direct = h('div', { class: 'direct' },
+          h('p', { class: 'stat-note' }, 'Pas de facture ? Apport, remboursement d’associé, frais bancaires… choisissez le compte :'),
+          h('div', { class: 'row-controls' }, select, go));
+      }
       panel.replaceChildren(
+        direct,
         linked.length > 0 && h('div', {}, h('p', { class: 'stat-note' }, 'Documents reliés'), ...linked),
-        r.remainingCents > 0 && h('p', { class: 'stat-note' }, `Reste à rapprocher : ${euro(r.remainingCents)}`),
-        r.remainingCents > 0 && (suggestions.length ? h('div', {}, ...suggestions) : h('p', { class: 'muted' }, 'Aucun document validé ne correspond. Ajoutez et validez la facture dans Factures.')),
+        t.status !== 'sans_justificatif' && r.remainingCents > 0 && h('p', { class: 'stat-note' }, `Reste à rapprocher : ${euro(r.remainingCents)}`),
+        t.status !== 'sans_justificatif' && r.remainingCents > 0 && (suggestions.length ? h('div', {}, ...suggestions) : h('p', { class: 'muted' }, 'Aucun document validé ne correspond. Ajoutez et validez la facture dans Factures.')),
         msg);
       panel.replaceChildren(...[...panel.childNodes].filter(Boolean));
     } catch (err) { panel.replaceChildren(h('p', { class: 'form-error' }, err.message)); }
@@ -271,7 +288,7 @@ async function bankView(session) {
     h('section', { class: 'card' },
       h('h2', {}, list.total > list.items.length ? `Dernières opérations (${list.items.length} sur ${list.total})` : 'Dernières opérations'),
       list.items.length
-        ? h('div', {}, list.items.map((t) => txItem(t, session.permissions.includes('bank:match'))))
+        ? h('div', {}, list.items.map((t) => txItem(t, session.permissions.includes('bank:match'), session.permissions.includes('ledger:write'))))
         : empty('bank', 'Aucune opération', 'Vos opérations apparaîtront ici après le premier import.')),
     list.imports.length > 0 && h('section', { class: 'card' },
       h('h2', {}, 'Historique des imports'),
